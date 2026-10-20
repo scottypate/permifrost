@@ -129,6 +129,8 @@ Please find below the links between Permifrost permissions and Snowflake grants.
 |           | write                  | insert, update, delete, truncate, references                                                                        |
 | Semantic views | read              | select, references                                                                                                  |
 |           | write                  | not supported (rejected by the spec check)                                                                          |
+| Procedures | read                  | usage (`db.schema.*` only)                                                                                          |
+|           | write                  | not supported (rejected by the spec check)                                                                          |
 
 
 Tables and views are listed under `tables` and handled properly behind the
@@ -161,6 +163,30 @@ roles:
           read:
             - analytics.finance.*
             - analytics.marts.arr_semantic_view
+```
+
+Procedures are listed under `procedures` and are wildcard-only: the only
+accepted form is `db.schema.*`. Named procedures (which would need a signature
+such as `NAME(NUMBER, VARCHAR)`), `db.*.*`, wildcarded schema names and a
+`write` key are rejected by the spec check. Each entry issues `GRANT USAGE ON
+FUTURE PROCEDURES IN SCHEMA` and `GRANT USAGE ON ALL PROCEDURES IN SCHEMA`;
+the `ALL` grant is issued on every run. The schema must exist (checked like any
+other `db.schema.*` entry); procedures need not. Any schema in a spec database
+where the role holds `USAGE` on procedures (or future procedures) that is not
+declared gets `REVOKE USAGE ON ALL PROCEDURES IN SCHEMA` (and the `FUTURE`
+equivalent), once per schema, even for a role that declares no `procedures` at
+all. `OWNERSHIP` is never touched.
+
+```yaml
+roles:
+  - runner:
+      privileges:
+        databases:
+          read:
+            - analytics
+        procedures:
+          read:
+            - analytics.finance.*
 ```
 
 ### Database roles

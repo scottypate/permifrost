@@ -240,6 +240,59 @@ class SnowflakeConnector:
         ]
 
     @staticmethod
+    def split_identifier(name: str) -> List[str]:
+        """
+        Split a dotted identifier on the dots that are outside double quotes,
+        so `DB.SCH."NAME(A.B, C)"` yields three parts.
+        """
+        parts: List[str] = []
+        current = ""
+        in_quotes = False
+        for char in name:
+            if char == '"':
+                in_quotes = not in_quotes
+            if char == "." and not in_quotes:
+                parts.append(current)
+                current = ""
+            else:
+                current += char
+        parts.append(current)
+        return parts
+
+    @staticmethod
+    def procedure_grant_name(name: str) -> str:
+        """
+        Reduce the `name` of a procedure row from SHOW [FUTURE] GRANTS to
+        something Permifrost can compare with its wildcard-only spec.
+
+        Procedure names carry the signature, e.g. DB.SCH."NAME(NUMBER, VARCHAR)"
+        (possibly unquoted). Procedures are only granted per schema, so a
+        grant on an existing procedure becomes `db.schema.*` (one entry per
+        schema after de-duplication) and a future grant, whose last part is
+        `<PROCEDURE>`, becomes `db.schema.<procedure>`.
+        """
+        parts = SnowflakeConnector.split_identifier(name)
+        if len(parts) < 3:
+            return SnowflakeConnector.snowflaky(name)
+        database = SnowflakeConnector.snowflaky(parts[0])
+        schema = SnowflakeConnector.snowflaky(parts[1])
+        # Everything after the schema is the procedure (and its signature)
+        last = ".".join(parts[2:]).strip()
+        if re.match("^<procedure>$", last, re.IGNORECASE) is not None:
+            return f"{database}.{schema}.<procedure>"
+        return f"{database}.{schema}.*"
+
+    @staticmethod
+    def grant_name(granted_on: str, name: str) -> str:
+        """
+        Name of a SHOW GRANTS row as Permifrost keys it. Procedures need
+        their signature stripped; everything else is just snowflaky.
+        """
+        if granted_on == "procedure":
+            return SnowflakeConnector.procedure_grant_name(name)
+        return SnowflakeConnector.snowflaky(name)
+
+    @staticmethod
     def normalize_granted_on(granted_on: str) -> str:
         """
         Lowercase the object type of a SHOW [FUTURE] GRANTS row. Semantic views
@@ -274,10 +327,13 @@ class SnowflakeConnector:
                 role = result["grantee_name"].lower()
                 privilege = result["privilege"].lower()
                 granted_on = self.normalize_granted_on(result["grant_on"])
+                # Future procedure rows are marked `<PROCEDURE>` in the name
+                if re.search(r"\.<procedure>$", result["name"], re.IGNORECASE):
+                    granted_on = "procedure"
 
                 future_grants.setdefault(role, {}).setdefault(privilege, {}).setdefault(
                     granted_on, []
-                ).append(SnowflakeConnector.snowflaky(result["name"]))
+                ).append(SnowflakeConnector.grant_name(granted_on, result["name"]))
 
             else:
                 continue
@@ -298,7 +354,7 @@ class SnowflakeConnector:
             granted_on = self.normalize_granted_on(result["granted_on"])
 
             grants.setdefault(privilege, {}).setdefault(granted_on, []).append(
-                SnowflakeConnector.snowflaky(result["name"])
+                SnowflakeConnector.grant_name(granted_on, result["name"])
             )
 
         return grants
@@ -313,7 +369,7 @@ class SnowflakeConnector:
             privilege = result["privilege"].lower()
             granted_on = self.normalize_granted_on(result["granted_on"])
             grant_option = result["grant_option"].lower() == "true"
-            name = SnowflakeConnector.snowflaky(result["name"])
+            name = SnowflakeConnector.grant_name(granted_on, result["name"])
 
             grants.setdefault(privilege, {}).setdefault(granted_on, {}).setdefault(
                 name, {}
@@ -354,9 +410,9 @@ class SnowflakeConnector:
         results = self.run_query(query).fetchall()
 
         for result in results:
-            roles[
-                SnowflakeConnector.snowflaky(result["name"])
-            ] = SnowflakeConnector.snowflaky(result["owner"])
+            roles[SnowflakeConnector.snowflaky(result["name"])] = (
+                SnowflakeConnector.snowflaky(result["owner"])
+            )
         return roles
 
     def run_query(self, query: str):
@@ -461,7 +517,11 @@ class SnowflakeConnector:
 
             # If a future object, return in lower case - no need to quote
             elif (
-                re.match("<(table|view|schema|semantic[ _]view)>", part, re.IGNORECASE)
+                re.match(
+                    "<(table|view|schema|semantic[ _]view|procedure)>",
+                    part,
+                    re.IGNORECASE,
+                )
                 is not None
             ):
                 new_name_parts.append(part.lower().replace(" ", "_"))
