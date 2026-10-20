@@ -19,6 +19,9 @@ Changelog](http://keepachangelog.com/).
 - Semantic view grants
   - New `privileges.semantic_views.read` (select, references; ALL and FUTURE for wildcards, with revokes)
   - `create semantic view` added to the schema `write` privileges
+- Procedure grants
+  - New `privileges.procedures.read` (usage; `db.schema.*` only, no named procedures, no `db.*.*`, no `write`)
+  - Emits `GRANT USAGE ON FUTURE` and `ON ALL PROCEDURES IN SCHEMA`; undeclared schemas get `REVOKE USAGE ON ALL` / `ON FUTURE PROCEDURES IN SCHEMA`; OWNERSHIP is never touched
   
 ### Fixes
 

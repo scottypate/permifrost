@@ -109,6 +109,7 @@ SNOWFLAKE_SPEC_ROLE_SCHEMA = """
             - schemas
             - tables
             - semantic_views
+            - procedures
         valuesrules:
             type: dict
             allowed:

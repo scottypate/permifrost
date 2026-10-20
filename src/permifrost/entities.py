@@ -13,6 +13,7 @@ class EntitySchema(TypedDict):
     table_refs: Set[str]
     tables_by_database: Dict
     semantic_view_refs: Set[str]
+    procedure_refs: Set[str]
     roles: Set[str]
     role_refs: Set[str]
     users: Set[str]
@@ -34,6 +35,7 @@ class EntityGenerator:
             "table_refs": set(),
             "tables_by_database": dict(),
             "semantic_view_refs": set(),
+            "procedure_refs": set(),
             "roles": set(),
             "role_refs": set(),
             "users": set(),
@@ -166,6 +168,7 @@ class EntityGenerator:
         self.generate_implicit_refs_from_schemas()
         self.generate_implicit_refs_from_tables()
         self.generate_implicit_refs_from_semantic_views()
+        self.generate_implicit_refs_from_procedures()
         self.group_table_by_database()
         # Add implicit references to DBs and Schemas.
         #  e.g. RAW.MYSCHEMA.TABLE references also DB RAW and Schema MYSCHEMA
@@ -197,6 +200,16 @@ class EntityGenerator:
                 self.entities["database_refs"].add(name_parts[0])
 
             if len(name_parts) > 1 and name_parts[1] != "*":
+                self.entities["schema_refs"].add(f"{name_parts[0]}.{name_parts[1]}")
+
+    def generate_implicit_refs_from_procedures(self):
+        """Adds implicit db/schema refs from procedures (always DB.SCHEMA.*)"""
+        for procedure in self.entities["procedure_refs"]:
+            name_parts = procedure.split(".")
+            if name_parts[0] != "*":
+                self.entities["database_refs"].add(name_parts[0])
+
+            if len(name_parts) > 1 and "*" not in name_parts[1]:
                 self.entities["schema_refs"].add(f"{name_parts[0]}.{name_parts[1]}")
 
     def ensure_valid_entity_names(self, entities: EntitySchema) -> List[str]:
@@ -249,6 +262,21 @@ class EntityGenerator:
                     f"Name error: Not a valid semantic view name: {semantic_view}"
                     " (Can't have a semantic view name after selecting all"
                     " schemas with *: DB.SCHEMA.[SEMANTIC_VIEW | *])"
+                )
+
+        for procedure in entities["procedure_refs"]:
+            name_parts = procedure.split(".")
+            if (
+                len(name_parts) != 3
+                or "*" in name_parts[0]
+                or "*" in name_parts[1]
+                or name_parts[2] != "*"
+            ):
+                error_messages.append(
+                    f"Name error: Not a valid procedure name: {procedure}"
+                    " (Only DB.SCHEMA.* is supported: named procedures,"
+                    " database-wide DB.*.* and wildcarded schema names are"
+                    " not)"
                 )
 
         return error_messages
@@ -521,6 +549,28 @@ class EntityGenerator:
                     f"privileges for role {role_name}"
                 )
 
+    def generate_procedure_roles(self, config, role_name):
+        read_databases, _ = self.generate_read_write_database_names(config)
+        procedures = config.get("privileges", {}).get("procedures", {})
+
+        if "write" in procedures:
+            # USAGE is the only privilege Permifrost manages on a procedure,
+            # so there is nothing for `write` to mean.
+            self.error_messages.append(
+                "Privilege Error: `privileges.procedures.write` is not "
+                f"supported (role {role_name}); use `read`"
+            )
+
+        for procedure in procedures.get("read", []):
+            self.entities["procedure_refs"].add(procedure)
+            procedure_db = procedure.split(".")[0]
+            if procedure_db not in read_databases:
+                self.error_messages.append(
+                    f"Privilege Error: Database {procedure_db} referenced in "
+                    "procedure read privileges but not in database "
+                    f"privileges for role {role_name}"
+                )
+
     def generate_ownership_roles(self, config, role_name):
         try:
             for schema in config["owns"]["databases"]:
@@ -569,6 +619,7 @@ class EntityGenerator:
                 self.generate_schema_roles(config, role_name)
                 self.generate_table_roles(config, role_name)
                 self.generate_semantic_view_roles(config, role_name)
+                self.generate_procedure_roles(config, role_name)
                 self.generate_ownership_roles(config, role_name)
 
     def generate_user_fn(self, config, key, ref, user_name):

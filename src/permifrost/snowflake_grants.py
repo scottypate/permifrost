@@ -21,6 +21,8 @@ GRANT_FUTURE_PRIVILEGES_TEMPLATE = "GRANT {privileges} ON FUTURE {resource_type}
 
 REVOKE_FUTURE_PRIVILEGES_TEMPLATE = "REVOKE {privileges} ON FUTURE {resource_type}s IN {grouping_type} {grouping_name} FROM ROLE {role}"
 
+REVOKE_ALL_PRIVILEGES_TEMPLATE = "REVOKE {privileges} ON ALL {resource_type}s IN {grouping_type} {grouping_name} FROM ROLE {role}"
+
 ALTER_USER_TEMPLATE = "ALTER USER {user_name} SET {privileges}"
 
 # SELECT to query a semantic view, REFERENCES so BI tools (e.g. Omni) can import it
@@ -30,6 +32,9 @@ SEMANTIC_VIEW_READ_PRIVILEGES = "select, references"
 # `read` only grants the read set; MONITOR is never granted, but is revoked when
 # a managed role holds it without it being declared.
 SEMANTIC_VIEW_MANAGED_PRIVILEGES = "select, references, monitor"
+
+# `read` on procedures is USAGE (CALL a procedure). OWNERSHIP is never managed.
+PROCEDURE_READ_PRIVILEGES = "usage"
 
 GRANT_OWNERSHIP_TEMPLATE = "GRANT OWNERSHIP ON {resource_type} {resource_name} TO ROLE {role_name} COPY CURRENT GRANTS"
 
@@ -389,6 +394,21 @@ class SnowflakeGrantsGenerator:
             role=role, semantic_views=read, shared_dbs=shared_dbs, spec_dbs=spec_dbs
         )
 
+    def _generate_procedure_commands(self, role, config, shared_dbs, spec_dbs):
+        procedures = config.get("privileges", {}).get("procedures", {})
+        read = procedures.get("read", [])
+
+        if len(read) == 0:
+            logger.debug(
+                "`privileges.procedures.read` not found for role {}, skipping generation of procedures GRANT statements.".format(
+                    role
+                )
+            )
+
+        return self.generate_procedure_grants(
+            role=role, procedures=read, shared_dbs=shared_dbs, spec_dbs=spec_dbs
+        )
+
     def generate_grant_privileges_to_role(
         self, role: str, config: Dict[str, Any], shared_dbs: Set, spec_dbs: Set
     ) -> List[Dict]:
@@ -457,6 +477,11 @@ class SnowflakeGrantsGenerator:
             role, config, shared_dbs, spec_dbs
         )
         sql_commands.extend(semantic_view_commands)
+
+        procedure_commands = self._generate_procedure_commands(
+            role, config, shared_dbs, spec_dbs
+        )
+        sql_commands.extend(procedure_commands)
 
         return sql_commands
 
@@ -1916,6 +1941,113 @@ class SnowflakeGrantsGenerator:
                 GRANT_ALL_PRIVILEGES_TEMPLATE,
             )
         ]
+
+    def generate_procedure_grants(
+        self,
+        role: str,
+        procedures: List[str],
+        shared_dbs: Set,
+        spec_dbs: Set,
+    ) -> List[Dict]:
+        """
+        Generate the GRANT and REVOKE statements for procedures.
+
+        Wildcard-only: every entry is `db.schema.*` (the spec check rejects
+        anything else), so no procedure signatures are ever handled. Each
+        entry yields USAGE ON FUTURE and ON ALL PROCEDURES IN SCHEMA. The ALL
+        grant is emitted unconditionally: it is the only way to cover
+        procedures that already exist, and re-granting is a no-op.
+
+        Revokes are per schema, from SHOW GRANTS rows with granted_on
+        PROCEDURE and privilege USAGE, which the connector reduces to
+        `db.schema.*` (existing procedures) and `db.schema.<procedure>`
+        (future grants). OWNERSHIP is never looked at.
+
+        role: the name of the role the privileges are GRANTed to
+        procedures: the `privileges.procedures.read` entries
+        shared_dbs: a set of all the shared databases defined in the spec.
+        spec_dbs: a set of all the databases defined in the spec.
+        """
+        sql_commands: List[Dict] = []
+        declared_schemas: Set[str] = set()
+        role_name = SnowflakeConnector.snowflaky_user_role(role)
+
+        for procedure in procedures:
+            database_name, schema_name = procedure.split(".")[:2]
+            if database_name in shared_dbs:
+                continue
+
+            schema = SnowflakeConnector.snowflaky(f"{database_name}.{schema_name}")
+            declared_schemas.add(schema)
+            future_granted = self.is_granted_privilege(
+                role, PROCEDURE_READ_PRIVILEGES, "procedure", f"{schema}.<procedure>"
+            )
+            sql_commands.append(
+                {
+                    "already_granted": future_granted,
+                    "sql": GRANT_FUTURE_PRIVILEGES_TEMPLATE.format(
+                        privileges=PROCEDURE_READ_PRIVILEGES,
+                        resource_type="procedure",
+                        grouping_type="schema",
+                        grouping_name=schema,
+                        role=role_name,
+                    ),
+                }
+            )
+            sql_commands.append(
+                {
+                    "already_granted": False,
+                    "sql": GRANT_ALL_PRIVILEGES_TEMPLATE.format(
+                        privileges=PROCEDURE_READ_PRIVILEGES,
+                        resource_type="procedure",
+                        grouping_type="schema",
+                        grouping_name=schema,
+                        role=role_name,
+                    ),
+                }
+            )
+
+        # REVOKES: one statement per undeclared schema (and kind)
+        granted = (
+            self.grants_to_role.get(role, {})
+            .get(PROCEDURE_READ_PRIVILEGES, {})
+            .get("procedure", [])
+        )
+        revoke_all: List[str] = []
+        revoke_future: List[str] = []
+        for entry in sorted(set(granted)):
+            parts = SnowflakeConnector.split_identifier(entry)
+            database_name = parts[0]
+            schema = ".".join(parts[:2])
+            if (
+                len(parts) < 3
+                or schema in declared_schemas
+                or database_name in shared_dbs
+                or database_name not in spec_dbs
+            ):
+                continue
+            target = revoke_future if parts[2] == "<procedure>" else revoke_all
+            if schema not in target:
+                target.append(schema)
+
+        for schemas, template in (
+            (revoke_all, REVOKE_ALL_PRIVILEGES_TEMPLATE),
+            (revoke_future, REVOKE_FUTURE_PRIVILEGES_TEMPLATE),
+        ):
+            for schema in schemas:
+                sql_commands.append(
+                    {
+                        "already_granted": False,
+                        "sql": template.format(
+                            privileges=PROCEDURE_READ_PRIVILEGES,
+                            resource_type="procedure",
+                            grouping_type="schema",
+                            grouping_name=schema,
+                            role=role_name,
+                        ),
+                    }
+                )
+        return sql_commands
 
     def generate_alter_user(self, user: str, config: Dict[str, Any]) -> List[Dict]:
         """
