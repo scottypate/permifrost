@@ -322,17 +322,22 @@ class SnowflakeGrantsGenerator:
         """
         Generate GRANT/REVOKE DATABASE ROLE statements for a declared role.
 
-        The `database_roles` list is the complete set the role should hold:
-        every declared entry is granted (flagged `already_granted` when held)
-        and every database role the role holds that is not declared is revoked,
-        in any database. A missing key is an empty list.
+        Database roles are opt-in per role. With no `database_roles` key the
+        role's database roles are not managed: nothing is granted or revoked.
+        When the key is present the list is the complete set the role should
+        hold: every declared entry is granted (flagged `already_granted` when
+        held) and every database role the role holds that is not declared is
+        revoked, in any database. `database_roles: []` revokes them all.
 
         role: the declared role
         config: the subtree for the role as specified in the spec
         """
+        if "database_roles" not in config:
+            return []
+
         declared = [
             SnowflakeConnector.snowflaky(database_role)
-            for database_role in config.get("database_roles", [])
+            for database_role in config["database_roles"]
         ]
         grantee = SnowflakeConnector.snowflaky_user_role(role)
         sql_commands: List[Dict] = []

@@ -215,10 +215,12 @@ This generates `GRANT DATABASE ROLE snowflake.cortex_user TO ROLE
 ar_dbr_snowflake_cortex_user`, and `REVOKE DATABASE ROLE ... FROM ROLE ...` for
 anything the role holds that is not listed.
 
-- The list is the complete set. A role declared in the spec has every
-  undeclared database role revoked, in any database. A missing `database_roles`
-  key is the same as `[]`, so existing specs start revoking database roles
-  their roles hold. This is a breaking change.
+- Management is opt-in per role. A role with no `database_roles` key is not
+  managed: Permifrost neither grants nor revokes its database roles, so
+  existing specs are unaffected.
+- When the key is present, the list is the complete set. Every database role
+  the role holds that is not listed is revoked, in any database, and
+  `database_roles: []` revokes them all.
 - Roles only referenced in the spec (for example in a `member_of`) and roles not
   in the spec (`accountadmin`, `public`) are never touched, unless declared.
 - Database roles are memberships: `--ignore-memberships` skips them, and their

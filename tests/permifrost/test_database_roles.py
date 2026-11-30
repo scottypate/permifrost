@@ -61,15 +61,18 @@ class TestDatabaseRoleGrants:
             f"REVOKE DATABASE ROLE other_db.some_role FROM ROLE {ROLE}"
         ]
 
-    def test_missing_key_is_empty_list_and_revokes_all_held(self):
+    def test_missing_key_is_not_managed(self):
         grants = held(CORTEX_USER, "snowflake.copilot_user")
-        assert database_role_sql(grants, {}) == [
+        generator = SnowflakeGrantsGenerator(grants, {})
+        assert generator.generate_database_role_grants(ROLE, {}) == []
+        assert database_role_sql(grants, {"member_of": []}) == []
+
+    def test_empty_list_revokes_all_held(self):
+        grants = held(CORTEX_USER, "snowflake.copilot_user")
+        assert database_role_sql(grants, {"database_roles": []}) == [
             REVOKE,
             f"REVOKE DATABASE ROLE snowflake.copilot_user FROM ROLE {ROLE}",
         ]
-        assert database_role_sql(grants, {"database_roles": []}) == database_role_sql(
-            grants, {}
-        )
 
     def test_role_with_no_database_roles_and_none_held_is_silent(self):
         assert database_role_sql({}, {"member_of": ["ar_x"]}) == []
@@ -111,7 +114,7 @@ class TestDatabaseRoleGrants:
         sql = [
             c["sql"]
             for c in generator.generate_grant_roles(
-                "roles", ROLE, {"member_of": ["ar_x"]}
+                "roles", ROLE, {"member_of": ["ar_x"], "database_roles": []}
             )
         ]
         assert sql.index(f"GRANT ROLE ar_x TO role {ROLE}") < sql.index(REVOKE)
@@ -217,9 +220,19 @@ class TestDatabaseRolesThroughSpecLoader:
         assert not [s for s in sql if "public" in s]
         assert [s for s in sql if "DATABASE ROLE" in s] == [GRANT]
 
-    def test_old_spec_without_database_roles_now_revokes_held_ones(self, mocker):
-        """BREAKING: absent key == [], so held database roles are revoked."""
+    def test_spec_without_database_roles_leaves_held_ones_alone(self, mocker):
+        """An absent key means unmanaged: specs written before database_roles
+        existed must not start revoking database roles on upgrade."""
         spec = roles_spec(ar_plain={"member_of": ["ar_x"]}, ar_x={"member_of": []})
+        grants = {"ar_plain": {"usage": {"database_role": [CORTEX_USER]}}}
+        queries = build_loader(mocker, spec, grants).generate_permission_queries()
+        assert not [q for q in queries if "DATABASE ROLE" in q["sql"]]
+
+    def test_spec_with_empty_database_roles_revokes_held_ones(self, mocker):
+        spec = roles_spec(
+            ar_plain={"member_of": ["ar_x"], "database_roles": []},
+            ar_x={"member_of": []},
+        )
         grants = {"ar_plain": {"usage": {"database_role": [CORTEX_USER]}}}
         queries = build_loader(mocker, spec, grants).generate_permission_queries()
         assert {

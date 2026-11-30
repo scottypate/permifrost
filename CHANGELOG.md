@@ -27,12 +27,12 @@ Changelog](http://keepachangelog.com/).
   - Undeclared dynamic table `select` grants are revoked; `SHOW GRANTS` rows `DYNAMIC_TABLE` / `<DYNAMIC_TABLE>` are keyed `dynamic_table`, apart from `table`
 - Database role grants
   - New role key `database_roles: [db.database_role]` (`GRANT/REVOKE DATABASE ROLE ... TO/FROM ROLE`)
-  - **BREAKING**: for every role declared in the spec, `database_roles` is the
-    complete set. Database roles the role holds that are not listed are revoked
-    in any database, and a missing key means `[]`. Existing specs will start
-    revoking database roles held by their roles (e.g. `SNOWFLAKE.CORTEX_USER`);
-    declare them before upgrading. Roles only referenced in the spec, or not in
-    it, are untouched.
+  - Opt-in per role: a role with no `database_roles` key is not managed, so
+    existing specs keep the database roles their roles hold (e.g.
+    `SNOWFLAKE.CORTEX_USER`). When the key is present the list is the complete
+    set: database roles the role holds that are not listed are revoked in any
+    database, and `database_roles: []` revokes them all. Roles only referenced
+    in the spec, or not in it, are untouched.
   - The spec check fails when a listed database role does not exist or cannot be
     listed by `securityadmin`
   
