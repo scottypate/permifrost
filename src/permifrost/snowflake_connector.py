@@ -360,6 +360,11 @@ class SnowflakeConnector:
                 # Future procedure rows are marked `<PROCEDURE>` in the name
                 if re.search(r"\.<procedure>$", result["name"], re.IGNORECASE):
                     granted_on = "procedure"
+                # Future dynamic table rows are marked `<DYNAMIC_TABLE>`; key them
+                # by the marker so a `TABLE` grant_on never files them under
+                # `table` (which would emit REVOKE ... ON TABLE db.s.<dynamic_table>)
+                elif re.search(r"\.<dynamic[ _]table>$", result["name"], re.IGNORECASE):
+                    granted_on = "dynamic_table"
 
                 future_grants.setdefault(role, {}).setdefault(privilege, {}).setdefault(
                     granted_on, []
