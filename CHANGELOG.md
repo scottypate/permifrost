@@ -22,6 +22,9 @@ Changelog](http://keepachangelog.com/).
 - Procedure grants
   - New `privileges.procedures.read` (usage; `db.schema.*` only, no named procedures, no `db.*.*`, no `write`)
   - Emits `GRANT USAGE ON FUTURE` and `ON ALL PROCEDURES IN SCHEMA`; undeclared schemas get `REVOKE USAGE ON ALL` / `ON FUTURE PROCEDURES IN SCHEMA`; OWNERSHIP is never touched
+- Dynamic table grants
+  - `privileges.tables` read and write entries also grant `select` on dynamic tables: `ALL` and `FUTURE DYNAMIC TABLES` for wildcards (schema, and database for `db.*.*`), `ON DYNAMIC TABLE` for a named one; `ON ALL/FUTURE TABLES` does not reach dynamic tables
+  - Undeclared dynamic table `select` grants are revoked; `SHOW GRANTS` rows `DYNAMIC_TABLE` / `<DYNAMIC_TABLE>` are keyed `dynamic_table`, apart from `table`
 - Database role grants
   - New role key `database_roles: [db.database_role]` (`GRANT/REVOKE DATABASE ROLE ... TO/FROM ROLE`)
   - **BREAKING**: for every role declared in the spec, `database_roles` is the

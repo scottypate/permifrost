@@ -204,6 +204,32 @@ class SnowflakeConnector:
 
         return names
 
+    def show_dynamic_tables(
+        self, database: Optional[str] = None, schema: Optional[str] = None
+    ) -> List[str]:
+        names = []
+
+        if schema:
+            query = f"SHOW DYNAMIC TABLES IN SCHEMA {schema}"
+        elif database:
+            query = f"SHOW DYNAMIC TABLES IN DATABASE {database}"
+        else:
+            query = "SHOW DYNAMIC TABLES IN ACCOUNT"
+
+        results = self.run_query(query).fetchall()
+
+        for result in results:
+            schema_name = result["schema_name"]
+            table_name = result["name"]
+            if schema_name == schema_name.lower():
+                schema_name = f'"{schema_name}"'
+            if table_name == table_name.lower():
+                table_name = f'"{table_name}"'
+            identifier = f"{result['database_name']}.{schema_name}.{table_name}"
+            names.append(SnowflakeConnector.snowflaky(identifier))
+
+        return names
+
     def show_semantic_views(
         self, database: Optional[str] = None, schema: Optional[str] = None
     ) -> List[str]:
@@ -298,14 +324,18 @@ class SnowflakeConnector:
         Lowercase the object type of a SHOW [FUTURE] GRANTS row. Semantic views
         may be reported as `SEMANTIC_VIEW` or `SEMANTIC VIEW`; both map to
         `semantic_view` so they never collide with `view`/`table` and are
-        always found under the same key. Likewise `DATABASE_ROLE` /
-        `DATABASE ROLE` map to `database_role`, apart from account `role`.
+        always found under the same key. Dynamic tables likewise map
+        `DYNAMIC_TABLE` / `DYNAMIC TABLE` to `dynamic_table`, never `table`,
+        and `DATABASE_ROLE` / `DATABASE ROLE` map to `database_role`, apart
+        from account `role`.
         """
         granted_on = granted_on.lower()
-        if granted_on.replace(" ", "_") == "semantic_view":
-            return "semantic_view"
-        if granted_on.replace(" ", "_") == "database_role":
-            return "database_role"
+        if granted_on.replace(" ", "_") in (
+            "semantic_view",
+            "dynamic_table",
+            "database_role",
+        ):
+            return granted_on.replace(" ", "_")
         return granted_on
 
     def show_future_grants(
@@ -518,7 +548,7 @@ class SnowflakeConnector:
             # If a future object, return in lower case - no need to quote
             elif (
                 re.match(
-                    "<(table|view|schema|semantic[ _]view|procedure)>",
+                    "<(table|view|schema|semantic[ _]view|dynamic[ _]table|procedure)>",
                     part,
                     re.IGNORECASE,
                 )
