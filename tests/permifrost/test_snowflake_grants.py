@@ -1168,6 +1168,11 @@ class TestGenerateTableAndViewGrants:
             mock_connector.show_views,
         )
 
+        mocker.patch(
+            "permifrost.snowflake_grants.SnowflakeConnector.show_dynamic_tables",
+            mock_connector.show_dynamic_tables,
+        )
+
         tables_and_views_list = generator.generate_table_and_view_grants(
             test_grants_to_role_role,
             test_tables_config,
@@ -1175,9 +1180,14 @@ class TestGenerateTableAndViewGrants:
             set(test_spec_dbs),
         )
 
+        # Dynamic table grants are asserted in test_dynamic_tables.py; this
+        # test pins the table/view output, which they must not change.
         tables_and_views_list_sql = []
         for sql_dict in tables_and_views_list:
-            if not sql_dict["already_granted"]:
+            if (
+                not sql_dict["already_granted"]
+                and " dynamic table" not in sql_dict["sql"]
+            ):
                 tables_and_views_list_sql.append(sql_dict["sql"])
 
         # Sort list of SQL queries for readability

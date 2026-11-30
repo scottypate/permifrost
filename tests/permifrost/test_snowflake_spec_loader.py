@@ -1503,6 +1503,11 @@ class TestSpecFileLoading:
             "show_views",
             return_value=[],
         )
+        mocker.patch.object(
+            SnowflakeConnector,
+            "show_dynamic_tables",
+            return_value=[],
+        )
 
         expected = [
             'ALTER USER "first.last" SET DISABLED = FALSE',
