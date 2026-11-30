@@ -267,6 +267,41 @@ class TestDynamicTableConnector:
             }
         }
 
+    @pytest.mark.parametrize("grant_on", ["TABLE", "DYNAMIC TABLE", "dynamic_table"])
+    @pytest.mark.parametrize("future", ["<DYNAMIC_TABLE>", "<DYNAMIC TABLE>"])
+    def test_future_grants_are_keyed_by_marker_not_grant_on(
+        self, conn, mocker, grant_on, future
+    ):
+        """A <DYNAMIC_TABLE> row is never filed under `table`, whatever grant_on says."""
+        mocker.patch.object(
+            conn.run_query(),
+            "fetchall",
+            return_value=[
+                {
+                    "grant_to": "ROLE",
+                    "grantee_name": "SOME_ROLE",
+                    "privilege": "SELECT",
+                    "grant_on": grant_on,
+                    "name": f"DATABASE_1.SCHEMA_1.{future}",
+                },
+                {
+                    "grant_to": "ROLE",
+                    "grantee_name": "SOME_ROLE",
+                    "privilege": "SELECT",
+                    "grant_on": "TABLE",
+                    "name": "DATABASE_1.SCHEMA_1.<TABLE>",
+                },
+            ],
+        )
+        assert conn.show_future_grants(schema="database_1.schema_1") == {
+            "some_role": {
+                "select": {
+                    "dynamic_table": ["database_1.schema_1.<dynamic_table>"],
+                    "table": ["database_1.schema_1.<table>"],
+                }
+            }
+        }
+
     @pytest.mark.parametrize("future", ["<DYNAMIC_TABLE>", "<DYNAMIC TABLE>"])
     def test_future_grants_are_normalized(self, conn, mocker, future):
         mocker.patch.object(
