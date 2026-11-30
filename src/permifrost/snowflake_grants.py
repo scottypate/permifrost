@@ -21,6 +21,8 @@ GRANT_FUTURE_PRIVILEGES_TEMPLATE = "GRANT {privileges} ON FUTURE {resource_type}
 
 REVOKE_FUTURE_PRIVILEGES_TEMPLATE = "REVOKE {privileges} ON FUTURE {resource_type}s IN {grouping_type} {grouping_name} FROM ROLE {role}"
 
+REVOKE_ALL_PRIVILEGES_TEMPLATE = "REVOKE {privileges} ON ALL {resource_type}s IN {grouping_type} {grouping_name} FROM ROLE {role}"
+
 GRANT_DATABASE_ROLE_TEMPLATE = "GRANT DATABASE ROLE {database_role} TO ROLE {role}"
 
 REVOKE_DATABASE_ROLE_TEMPLATE = "REVOKE DATABASE ROLE {database_role} FROM ROLE {role}"
@@ -34,6 +36,14 @@ SEMANTIC_VIEW_READ_PRIVILEGES = "select, references"
 # `read` only grants the read set; MONITOR is never granted, but is revoked when
 # a managed role holds it without it being declared.
 SEMANTIC_VIEW_MANAGED_PRIVILEGES = "select, references, monitor"
+
+# Dynamic tables are their own object type: ON ALL/FUTURE TABLES grants do not
+# reach them. `tables` read and write both grant SELECT on them (the only
+# privilege a reader needs; MONITOR/OPERATE/OWNERSHIP are not managed).
+DYNAMIC_TABLE_READ_PRIVILEGES = "select"
+
+# `read` on procedures is USAGE (CALL a procedure). OWNERSHIP is never managed.
+PROCEDURE_READ_PRIVILEGES = "usage"
 
 GRANT_OWNERSHIP_TEMPLATE = "GRANT OWNERSHIP ON {resource_type} {resource_name} TO ROLE {role_name} COPY CURRENT GRANTS"
 
@@ -444,6 +454,21 @@ class SnowflakeGrantsGenerator:
             role=role, semantic_views=read, shared_dbs=shared_dbs, spec_dbs=spec_dbs
         )
 
+    def _generate_procedure_commands(self, role, config, shared_dbs, spec_dbs):
+        procedures = config.get("privileges", {}).get("procedures", {})
+        read = procedures.get("read", [])
+
+        if len(read) == 0:
+            logger.debug(
+                "`privileges.procedures.read` not found for role {}, skipping generation of procedures GRANT statements.".format(
+                    role
+                )
+            )
+
+        return self.generate_procedure_grants(
+            role=role, procedures=read, shared_dbs=shared_dbs, spec_dbs=spec_dbs
+        )
+
     def generate_grant_privileges_to_role(
         self, role: str, config: Dict[str, Any], shared_dbs: Set, spec_dbs: Set
     ) -> List[Dict]:
@@ -512,6 +537,11 @@ class SnowflakeGrantsGenerator:
             role, config, shared_dbs, spec_dbs
         )
         sql_commands.extend(semantic_view_commands)
+
+        procedure_commands = self._generate_procedure_commands(
+            role, config, shared_dbs, spec_dbs
+        )
+        sql_commands.extend(procedure_commands)
 
         return sql_commands
 
@@ -1815,7 +1845,17 @@ class SnowflakeGrantsGenerator:
 
         conn = SnowflakeConnector()
 
-        read_tables = tables.get("read", [])
+        # Dynamic tables: every `tables` entry, read or write, grants SELECT
+        # on dynamic tables too. A named entry that is a dynamic table is
+        # granted ON DYNAMIC TABLE only, never ON TABLE.
+        all_entries = list(
+            dict.fromkeys(tables.get("read", []) + tables.get("write", []))
+        )
+        named_dynamic_tables = self._named_dynamic_tables(conn, all_entries, shared_dbs)
+
+        read_tables = [
+            t for t in tables.get("read", []) if t not in named_dynamic_tables
+        ]
         read_command, read_table, read_views = self._generate_table_read_grants(
             conn, read_tables, shared_dbs, role
         )
@@ -1823,13 +1863,20 @@ class SnowflakeGrantsGenerator:
         read_grant_tables_full.extend(read_table)
         read_grant_views_full.extend(read_views)
 
-        write_tables = tables.get("write", [])
+        write_tables = [
+            t for t in tables.get("write", []) if t not in named_dynamic_tables
+        ]
         write_command, write_table, write_views = self._generate_table_write_grants(
             conn, write_tables, shared_dbs, role
         )
         sql_commands.extend(write_command)
         write_grant_tables_full.extend(write_table)
         write_grant_views_full.extend(write_views)
+
+        dt_commands, dt_grants_full = self._generate_dynamic_table_grants(
+            conn, all_entries, named_dynamic_tables, shared_dbs, role
+        )
+        sql_commands.extend(dt_commands)
 
         all_grant_tables = read_grant_tables_full + write_grant_tables_full
         all_grant_views = read_grant_views_full + write_grant_views_full
@@ -1844,7 +1891,142 @@ class SnowflakeGrantsGenerator:
                 write_grant_tables_full,
             )
         )
+
+        granted_dynamic_tables = list(
+            set(
+                self.grants_to_role.get(role, {})
+                .get("select", {})
+                .get("dynamic_table", [])
+            )
+        )
+        sql_commands.extend(
+            self._generate_revoke_select_privs(
+                role=role,
+                all_grant_resources=dt_grants_full,
+                shared_dbs=shared_dbs,
+                spec_dbs=spec_dbs,
+                privilege_set=DYNAMIC_TABLE_READ_PRIVILEGES,
+                resource_type="dynamic table",
+                granted_resources=granted_dynamic_tables,
+            )
+        )
         return sql_commands
+
+    def _named_dynamic_tables(
+        self, conn, entries: List[str], shared_dbs: Set
+    ) -> Set[str]:
+        """
+        The named (non-wildcard) `tables` entries that are dynamic tables.
+        SHOW DYNAMIC TABLES runs once per schema, and only for named entries,
+        so wildcard-only specs make no extra query.
+        """
+        named: Set[str] = set()
+        existing_by_schema: Dict[str, List[str]] = {}
+        for entry in entries:
+            name_parts = entry.split(".")
+            if len(name_parts) != 3 or "*" in name_parts or name_parts[0] in shared_dbs:
+                continue
+            schema = f"{name_parts[0]}.{name_parts[1]}"
+            if schema not in existing_by_schema:
+                existing_by_schema[schema] = conn.show_dynamic_tables(schema=schema)
+            if entry in existing_by_schema[schema]:
+                named.add(entry)
+        return named
+
+    def _generate_dynamic_table_grants(
+        self,
+        conn,
+        entries: List[str],
+        named_dynamic_tables: Set[str],
+        shared_dbs: Set,
+        role: str,
+    ) -> Tuple[List[Dict], List[str]]:
+        """
+        SELECT grants on dynamic tables for the `tables` entries of a role.
+
+        `db.*.*` grants ON FUTURE and ON ALL DYNAMIC TABLES in the database and
+        in each of its schemas; `db.schema.*` in that schema; a named entry
+        that is a dynamic table grants ON DYNAMIC TABLE. Same grammar and
+        already-granted logic as tables and views.
+
+        Returns (sql_commands, every dynamic table grant the spec declares),
+        the latter for revoking undeclared dynamic table grants.
+        """
+        sql_commands: List[Dict] = []
+        all_grants: List[str] = []
+
+        for entry in entries:
+            name_parts = entry.split(".")
+            database_name = name_parts[0] if 0 < len(name_parts) else None
+            schema_name = name_parts[1] if 1 < len(name_parts) else None
+            table_name = name_parts[2] if 2 < len(name_parts) else None
+
+            if database_name is None or database_name in shared_dbs:
+                continue
+
+            if table_name != "*":
+                if entry in named_dynamic_tables:
+                    all_grants.append(entry)
+                    sql_commands.append(
+                        {
+                            "already_granted": self.is_granted_privilege(
+                                role,
+                                DYNAMIC_TABLE_READ_PRIVILEGES,
+                                "dynamic_table",
+                                entry,
+                            ),
+                            "sql": GRANT_PRIVILEGES_TEMPLATE.format(
+                                privileges=DYNAMIC_TABLE_READ_PRIVILEGES,
+                                resource_type="dynamic table",
+                                resource_name=SnowflakeConnector.snowflaky(entry),
+                                role=SnowflakeConnector.snowflaky_user_role(role),
+                            ),
+                        }
+                    )
+                continue
+
+            if schema_name == "*":
+                future_database = f"{database_name}.<dynamic_table>"
+                all_grants.append(future_database)
+                sql_commands.extend(
+                    self._dynamic_table_group_grants(
+                        role, "database", database_name, future_database
+                    )
+                )
+
+            for schema in conn.full_schema_list(f"{database_name}.{schema_name}"):
+                future_schema = f"{schema}.<dynamic_table>"
+                all_grants.append(future_schema)
+                sql_commands.extend(
+                    self._dynamic_table_group_grants(
+                        role, "schema", schema, future_schema
+                    )
+                )
+
+        return sql_commands, all_grants
+
+    def _dynamic_table_group_grants(
+        self, role: str, grouping_type: str, grouping_name: str, future_name: str
+    ) -> List[Dict]:
+        already_granted = self.is_granted_privilege(
+            role, DYNAMIC_TABLE_READ_PRIVILEGES, "dynamic_table", future_name
+        )
+        return [
+            {
+                "already_granted": already_granted,
+                "sql": template.format(
+                    privileges=DYNAMIC_TABLE_READ_PRIVILEGES,
+                    resource_type="dynamic table",
+                    grouping_type=grouping_type,
+                    grouping_name=SnowflakeConnector.snowflaky(grouping_name),
+                    role=SnowflakeConnector.snowflaky_user_role(role),
+                ),
+            }
+            for template in (
+                GRANT_FUTURE_PRIVILEGES_TEMPLATE,
+                GRANT_ALL_PRIVILEGES_TEMPLATE,
+            )
+        ]
 
     def generate_semantic_view_grants(
         self,
@@ -1971,6 +2153,113 @@ class SnowflakeGrantsGenerator:
                 GRANT_ALL_PRIVILEGES_TEMPLATE,
             )
         ]
+
+    def generate_procedure_grants(
+        self,
+        role: str,
+        procedures: List[str],
+        shared_dbs: Set,
+        spec_dbs: Set,
+    ) -> List[Dict]:
+        """
+        Generate the GRANT and REVOKE statements for procedures.
+
+        Wildcard-only: every entry is `db.schema.*` (the spec check rejects
+        anything else), so no procedure signatures are ever handled. Each
+        entry yields USAGE ON FUTURE and ON ALL PROCEDURES IN SCHEMA. The ALL
+        grant is emitted unconditionally: it is the only way to cover
+        procedures that already exist, and re-granting is a no-op.
+
+        Revokes are per schema, from SHOW GRANTS rows with granted_on
+        PROCEDURE and privilege USAGE, which the connector reduces to
+        `db.schema.*` (existing procedures) and `db.schema.<procedure>`
+        (future grants). OWNERSHIP is never looked at.
+
+        role: the name of the role the privileges are GRANTed to
+        procedures: the `privileges.procedures.read` entries
+        shared_dbs: a set of all the shared databases defined in the spec.
+        spec_dbs: a set of all the databases defined in the spec.
+        """
+        sql_commands: List[Dict] = []
+        declared_schemas: Set[str] = set()
+        role_name = SnowflakeConnector.snowflaky_user_role(role)
+
+        for procedure in procedures:
+            database_name, schema_name = procedure.split(".")[:2]
+            if database_name in shared_dbs:
+                continue
+
+            schema = SnowflakeConnector.snowflaky(f"{database_name}.{schema_name}")
+            declared_schemas.add(schema)
+            future_granted = self.is_granted_privilege(
+                role, PROCEDURE_READ_PRIVILEGES, "procedure", f"{schema}.<procedure>"
+            )
+            sql_commands.append(
+                {
+                    "already_granted": future_granted,
+                    "sql": GRANT_FUTURE_PRIVILEGES_TEMPLATE.format(
+                        privileges=PROCEDURE_READ_PRIVILEGES,
+                        resource_type="procedure",
+                        grouping_type="schema",
+                        grouping_name=schema,
+                        role=role_name,
+                    ),
+                }
+            )
+            sql_commands.append(
+                {
+                    "already_granted": False,
+                    "sql": GRANT_ALL_PRIVILEGES_TEMPLATE.format(
+                        privileges=PROCEDURE_READ_PRIVILEGES,
+                        resource_type="procedure",
+                        grouping_type="schema",
+                        grouping_name=schema,
+                        role=role_name,
+                    ),
+                }
+            )
+
+        # REVOKES: one statement per undeclared schema (and kind)
+        granted = (
+            self.grants_to_role.get(role, {})
+            .get(PROCEDURE_READ_PRIVILEGES, {})
+            .get("procedure", [])
+        )
+        revoke_all: List[str] = []
+        revoke_future: List[str] = []
+        for entry in sorted(set(granted)):
+            parts = SnowflakeConnector.split_identifier(entry)
+            database_name = parts[0]
+            schema = ".".join(parts[:2])
+            if (
+                len(parts) < 3
+                or schema in declared_schemas
+                or database_name in shared_dbs
+                or database_name not in spec_dbs
+            ):
+                continue
+            target = revoke_future if parts[2] == "<procedure>" else revoke_all
+            if schema not in target:
+                target.append(schema)
+
+        for schemas, template in (
+            (revoke_all, REVOKE_ALL_PRIVILEGES_TEMPLATE),
+            (revoke_future, REVOKE_FUTURE_PRIVILEGES_TEMPLATE),
+        ):
+            for schema in schemas:
+                sql_commands.append(
+                    {
+                        "already_granted": False,
+                        "sql": template.format(
+                            privileges=PROCEDURE_READ_PRIVILEGES,
+                            resource_type="procedure",
+                            grouping_type="schema",
+                            grouping_name=schema,
+                            role=role_name,
+                        ),
+                    }
+                )
+        return sql_commands
 
     def generate_alter_user(self, user: str, config: Dict[str, Any]) -> List[Dict]:
         """

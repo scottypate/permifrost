@@ -31,6 +31,11 @@ class MockSnowflakeConnector(SnowflakeConnector):
     ) -> List[str]:
         return []
 
+    def show_dynamic_tables(
+        self, database: Optional[str] = None, schema: Optional[str] = None
+    ) -> List[str]:
+        return []
+
     def show_semantic_views(
         self, database: Optional[str] = None, schema: Optional[str] = None
     ) -> List[str]:

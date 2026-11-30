@@ -127,7 +127,10 @@ Please find below the links between Permifrost permissions and Snowflake grants.
 |           | write                  | monitor, create table, create view, create stage, create file format, create sequence, create function, create pipe, create semantic view |
 | Table     | read                   | select                                                                                                              |
 |           | write                  | insert, update, delete, truncate, references                                                                        |
+| Dynamic table (via `tables`) | read, write | select                                                                                                  |
 | Semantic views | read              | select, references                                                                                                  |
+|           | write                  | not supported (rejected by the spec check)                                                                          |
+| Procedures | read                  | usage (`db.schema.*` only)                                                                                          |
 |           | write                  | not supported (rejected by the spec check)                                                                          |
 
 
@@ -138,6 +141,14 @@ If `*` is provided as the parameter for tables the grant statement will use the
 `ALL <object_type>s in SCHEMA` syntax. It will also grant to future tables and
 views. See Snowflake documentation for [`ON
 FUTURE`](https://docs.snowflake.net/manuals/sql-reference/sql/grant-privilege.html#optional-parameters)
+
+Dynamic tables are also listed under `tables`. `ON ALL/FUTURE TABLES` grants do
+not reach them, so every `tables` entry (read or write) also grants `select` on
+`ALL` and `FUTURE DYNAMIC TABLES` in the schema (and the database for
+`db.*.*`); a named entry that is a dynamic table is granted `ON DYNAMIC TABLE`
+instead of `ON TABLE`. Only `select` is managed (and revoked when undeclared);
+`monitor`, `operate` and `ownership` are left alone, and the schema `write` set
+does not include `create dynamic table`.
 
 Semantic views are a separate object type and are listed under
 `semantic_views`, not `tables`. Only `read` exists: `select` and `references`
@@ -161,6 +172,30 @@ roles:
           read:
             - analytics.finance.*
             - analytics.marts.arr_semantic_view
+```
+
+Procedures are listed under `procedures` and are wildcard-only: the only
+accepted form is `db.schema.*`. Named procedures (which would need a signature
+such as `NAME(NUMBER, VARCHAR)`), `db.*.*`, wildcarded schema names and a
+`write` key are rejected by the spec check. Each entry issues `GRANT USAGE ON
+FUTURE PROCEDURES IN SCHEMA` and `GRANT USAGE ON ALL PROCEDURES IN SCHEMA`;
+the `ALL` grant is issued on every run. The schema must exist (checked like any
+other `db.schema.*` entry); procedures need not. Any schema in a spec database
+where the role holds `USAGE` on procedures (or future procedures) that is not
+declared gets `REVOKE USAGE ON ALL PROCEDURES IN SCHEMA` (and the `FUTURE`
+equivalent), once per schema, even for a role that declares no `procedures` at
+all. `OWNERSHIP` is never touched.
+
+```yaml
+roles:
+  - runner:
+      privileges:
+        databases:
+          read:
+            - analytics
+        procedures:
+          read:
+            - analytics.finance.*
 ```
 
 ### Database roles

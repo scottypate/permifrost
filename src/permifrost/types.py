@@ -25,6 +25,7 @@ class PrivilegeSchema(TypedDict):
     schemas: ReadWriteSchema
     tables: ReadWriteSchema
     semantic_views: ReadWriteSchema
+    procedures: ReadWriteSchema
 
 
 class OwnsSchema(TypedDict):
